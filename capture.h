@@ -123,8 +123,9 @@ private slots:
     remote = reply.value();
     GError *e = nullptr;
     QString cmd = QString("pipewiresrc fd=%1 path=%2 ! "
-                          "video/x-raw,format=(string){BGRA,BGRx,RGBA,RGBx} ! "
-                          "appsink name=frames sync=false max-buffers=2 "
+                          "video/x-raw,max-framerate=(fraction)20/"
+                          "1,format=(string){BGRA,BGRx,RGBA,RGBx} ! "
+                          "appsink name=frames sync=false max-buffers=1 "
                           "drop=true enable-last-sample=false")
                       .arg(remote.fileDescriptor())
                       .arg(node);
@@ -139,7 +140,7 @@ private slots:
     if (gst_element_set_state(pipeline, GST_STATE_PLAYING) ==
         GST_STATE_CHANGE_FAILURE)
       return fail("无法启动 PipeWire 视频流");
-    poll.start(15);
+    poll.start(8);
   }
   void receive() {
     while (auto m = gst_bus_pop(messages)) {

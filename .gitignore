@@ -10,3 +10,12 @@
 *.tar.gz
 __pycache__/
 .env*
+/appearance.ini
+/offline/*
+!/offline/worker.py
+!/offline/setup.py
+!/offline/requirements.txt
+*.whl
+*.zip
+*.onnx
+.venv/

@@ -1,11 +1,13 @@
 #include <LayerShellQt/Window>
 #include <QtConcurrent>
 
+#include "alpha.h"
 #include "capture.h"
 #include "capture.moc"
 #include <QtWidgets>
 #include <tesseract/baseapi.h>
 struct Result {
+  int alpha = -1;
   QString zh, en, error;
   QRect roi;
   QList<QRect> boxes;
@@ -13,7 +15,65 @@ struct Result {
   quint64 hash = 0;
   bool black = false;
 };
+struct Engine {
+  QProcess proc;
+  bool attempted = false;
+  QString path = QCoreApplication::applicationDirPath() + "/offline";
+  void close() {
+    proc.closeWriteChannel();
+    if (proc.state() != QProcess::NotRunning && !proc.waitForFinished(800)) {
+      proc.kill();
+      proc.waitForFinished(500);
+    }
+  }
+  ~Engine() { close(); }
+  QJsonArray ask(QByteArray data) {
+    int limit = 800;
+    if (proc.state() == QProcess::NotRunning) {
+      if (attempted)
+        return {};
+      attempted = true;
+      limit = 6000;
+      proc.setWorkingDirectory(path);
+      proc.start(path + "/python/bin/python3", {"-ISB", path + "/worker.py"});
+      if (!proc.waitForStarted(1500))
+        return {};
+    }
+    QElapsedTimer t;
+    t.start();
+    if (proc.write(data + "\n") < 0)
+      return {};
+    while (!proc.canReadLine()) {
+      if (t.elapsed() >= limit || !proc.waitForReadyRead(limit - t.elapsed())) {
+        proc.kill();
+        return {};
+      }
+    }
+    return QJsonDocument::fromJson(proc.readLine()).array();
+  }
+  QJsonArray read(const QImage &src) {
+    auto strip = src.scaledToHeight(48, Qt::SmoothTransformation)
+                     .convertToFormat(QImage::Format_RGB888);
+    if (strip.width() > 3200)
+      return {};
+    QByteArray pixels;
+    pixels.reserve(strip.width() * 48 * 3);
+    for (int y = 0; y < 48; y++)
+      pixels.append((const char *)strip.constScanLine(y), strip.width() * 3);
+    return ask("R" + pixels.toBase64());
+  }
+};
+
 struct Reader {
+  static Engine &engine() {
+    static thread_local Engine e;
+    return e;
+  }
+  bool allowMT = true;
+  Result guess;
+  QString lastGuess;
+  QHash<QString, QString> extra;
+
   Result out;
 
   tesseract::TessBaseAPI api;
@@ -36,31 +96,38 @@ struct Reader {
       for (int i = 0; i + 3 <= k.size(); i++)
         grams.insert(k.mid(i, 3), k);
     }
+    QFile supplementary(path + "/extra.tsv");
+    if (supplementary.open(QIODevice::ReadOnly)) {
+      while (!supplementary.atEnd()) {
+        auto row =
+            QString::fromUtf8(supplementary.readLine()).trimmed().split('\t');
+        if (row.size() == 2 && !dict.contains(row[0]))
+          extra.insert(row[0], row[1]);
+      }
+    }
     return !dict.empty();
   }
   QString match(QString s) {
-    if (s.size() < 3)
+    if (s.size() < 3 || s.size() > 120)
       return {};
-    for (int i = 0; i <= qMin(8, int(s.size() - 3)); i++) {
-      auto v = dict.value(s.mid(i));
-      if (!v.isEmpty() && (!i || s.size() - i >= 5)) {
-        out.similarity = 100;
-        return v;
-      }
+    const auto exact = dict.value(s);
+    if (!exact.isEmpty()) {
+      out.similarity = 100;
+      return exact;
     }
-    if (s.size() < 6 || s.size() > 120)
+    if (s.size() < 5)
       return {};
     QHash<QString, int> score;
     for (int i = 0; i + 3 <= s.size(); i++) {
       auto range = grams.equal_range(s.mid(i, 3));
       for (auto it = range.first; it != range.second; ++it)
-        if (abs(it.value().size() - s.size()) <= 2)
+        if (abs(it.value().size() - s.size()) <= 4)
           score[it.value()]++;
     }
     int best = 100, second = 100;
     QString hit;
     for (auto it = score.begin(); it != score.end(); ++it) {
-      if (it.value() < s.size() / 4)
+      if (it.value() < qMax(1, int(s.size() / 5)))
         continue;
       QString k = it.key();
       QList<int> d(k.size() + 1);
@@ -81,11 +148,81 @@ struct Reader {
       } else
         second = qMin(second, n);
     }
-    if (best < second && best <= qMin(3, int(s.size() / 6))) {
+    if (best < second && best <= qMin(4, int(s.size() / 5))) {
       out.similarity = 100 - 100 * best / s.size();
       return dict.value(hit);
     }
+    // Only tolerate a short unrecognized speaker tag after full-line lookup.
+    for (int i = 1; i <= 3 && s.size() - i >= 6; ++i) {
+      auto suffix = dict.value(s.mid(i));
+      if (!suffix.isEmpty()) {
+        out.similarity = 100 * (s.size() - i) / s.size();
+        return suffix;
+      }
+    }
+    // Recover a short unreadable name before an otherwise close full line.
+    if (s.size() >= 11) {
+      QString candidate;
+      int top = 100, runner = 100;
+      for (auto it = score.begin(); it != score.end(); ++it) {
+        auto k = it.key();
+        int offset = s.size() - k.size();
+        if (offset < 1 || offset > 4 || k.size() < 9 ||
+            it.value() < k.size() / 3)
+          continue;
+        int errors = 0;
+        for (int i = 0; i < k.size(); ++i)
+          errors += k[i] != s[offset + i];
+        if (errors < top) {
+          runner = top;
+          top = errors;
+          candidate = k;
+        } else
+          runner = qMin(runner, errors);
+      }
+      if (top < runner && top <= qMin(3, int(candidate.size() / 7))) {
+        out.similarity = 100 - 100 * top / candidate.size();
+        return dict.value(candidate);
+      }
+    }
     return {};
+  }
+  // Only hold an already matched caption when the same glyph strokes remain.
+  // Store a binary edge pattern in memory, never the captured frame.
+  Result previousMatch;
+  QList<QBitArray> strokes;
+  QSize previousSize;
+  QElapsedTimer matchedAt;
+  static QBitArray ink(const QImage &frame, QRect r) {
+    r = r.intersected(frame.rect().adjusted(2, 2, -2, -2));
+    QBitArray bits(r.width() * r.height());
+    int n = 0;
+    for (int y = r.top(); y <= r.bottom(); ++y) {
+      for (int x = r.left(); x <= r.right(); ++x, ++n) {
+        if (qGray(frame.pixel(x, y)) < 175)
+          continue;
+        if (qGray(frame.pixel(x - 2, y)) < 115 ||
+            qGray(frame.pixel(x + 2, y)) < 115 ||
+            qGray(frame.pixel(x, y - 2)) < 115 ||
+            qGray(frame.pixel(x, y + 2)) < 115)
+          bits.setBit(n);
+      }
+    }
+    return bits;
+  }
+  bool sameText(const QImage &frame) {
+    if (strokes.isEmpty() || previousSize != frame.size() ||
+        matchedAt.elapsed() > 3500)
+      return false;
+    for (int i = 0; i < strokes.size(); ++i) {
+      auto next = ink(frame, previousMatch.boxes.at(i));
+      const auto &old = strokes.at(i);
+      int overlap = (next & old).count(true);
+      if (overlap < 50 ||
+          overlap * 100 < 85 * qMax(next.count(true), old.count(true)))
+        return false;
+    }
+    return true;
   }
   Result process(QImage frame) {
     QElapsedTimer t;
@@ -104,23 +241,85 @@ struct Reader {
       }
     out.black = high < 10;
     out.en = scan(frame);
+    if (!out.en.isEmpty()) {
+      strokes.clear();
+      previousMatch = out;
+      previousSize = frame.size();
+      matchedAt.start();
+      for (auto box : out.boxes)
+        strokes << ink(frame, box);
+    } else if (!out.black && sameText(frame)) {
+      out.en = previousMatch.en;
+      out.boxes = previousMatch.boxes;
+      out.error = "字形稳定，沿用上次匹配";
+    } else
+      strokes.clear();
+    if (!out.en.isEmpty() && !out.boxes.isEmpty())
+      out.alpha = captionAlpha(frame, out.boxes.last());
     out.ms = t.elapsed();
     return out;
   }
   QString scan(QImage frame) {
-    auto en = readLines(frame, false);
-    if (!en.isEmpty() || out.boxes.isEmpty())
-      return en;
-    auto first = out;
-    out.boxes.clear();
-    out.zh.clear();
-    out.ocr = -1;
-    en = readLines(frame, true);
-    if (en.isEmpty())
-      out = first;
-    return en;
+    Result initial = out, first, weak;
+    QString pending;
+    guess = Result{};
+    auto prev = lastGuess;
+    lastGuess.clear();
+    for (int mode : {-1, 0, -2, 4, -3, 2, 1, 3}) {
+      out = initial;
+      auto en = readLines(frame, mode);
+      if (!en.isEmpty()) {
+        if (out.similarity >= 90 ||
+            (out.zh.size() >= 9 && out.similarity >= 80))
+          return en;
+        if (pending.isEmpty() || out.similarity > weak.similarity) {
+          pending = en;
+          weak = out;
+        }
+      }
+      if (mode == -1 && allowMT && !guess.zh.isEmpty() && prev == guess.zh &&
+          previousMatch.zh == guess.zh && previousMatch.error == "离线翻译") {
+        out = guess;
+        out.error = "离线翻译";
+        lastGuess = guess.zh;
+        return previousMatch.en;
+      }
+      if (mode == -1 || (first.zh.isEmpty() && !out.zh.isEmpty()))
+        first = out;
+      if (mode == 1 && first.boxes.isEmpty() && out.boxes.isEmpty())
+        break;
+    }
+    if (!pending.isEmpty() &&
+        !(weak.zh.size() <= 5 && weak.similarity < 90 && weak.ocr < 85)) {
+      out = weak;
+      return pending;
+    }
+    out = first;
+    if (allowMT && !guess.zh.isEmpty()) {
+      lastGuess = guess.zh;
+      out = guess;
+      if (prev == guess.zh) {
+        auto reply = engine().ask("T" + guess.zh.toUtf8());
+        if (reply.size() >= 2 && reply[1].toInt() > 0) {
+          auto v = reply[0].toString().simplified();
+          if (v.contains(QRegularExpression("[a-zA-Z]")) && v.size() < 350) {
+            out.error = "离线翻译";
+            out.similarity = 0;
+            return v;
+          }
+        } else
+          out.error = "离线翻译引擎不可用";
+      } else
+        out.error = "等待下一帧确认中文";
+    }
+    return {};
   }
-  QString readLines(QImage frame, bool strict) {
+  QString readLines(QImage frame, int mode) {
+    const bool neural = mode < 0;
+    const bool binary = mode == -3;
+    if (neural)
+      mode = mode == -1 ? 0 : 4;
+    bool strict = mode == 1;
     int H = frame.height(), W = frame.width(),
         w = qMin(W * 76 / 100, H * 138 / 100);
     if (H < 240 || w < 100)
@@ -132,23 +331,36 @@ struct Reader {
     out.roi = QRect((W - w) / 2, H * 72 / 100, w, img.height());
     QList<QRect> rows;
     QVector<int> projection(img.height());
-    int radius = qMax(2, H / 360);
+    int radius = qMax(2, H / (mode == 4 ? 480 : 360));
     for (int y = 0; y < img.height(); ++y) {
       auto p = (const QRgb *)img.constScanLine(y);
       auto dst = mask.scanLine(y);
       for (int x = 0; x < w; ++x) {
         int r = qRed(p[x]), g = qGreen(p[x]), b = qBlue(p[x]);
-        if (g < (strict ? 226 : 175) ||
-            !((qMin(r, b) >= 169 &&
+        if (g < (mode == 4   ? 82
+                 : mode >= 2 ? 135
+                 : strict    ? 226
+                             : 175) ||
+            !((qMin(r, b) >= (mode == 4   ? 74
+                              : mode >= 2 ? 125
+                                          : 169) &&
                std::max({r, g, b}) - std::min({r, g, b}) <= 40) ||
               (r > 219 && b < 155) || (b > 219 && r < 155)))
           continue;
         for (int dy : {0, -radius, radius}) {
           auto near = (const QRgb *)img.constScanLine(
               qBound(0, y + dy, img.height() - 1));
-          if (qGray(near[qMax(0, x - radius)]) < qMin(165, g - 48) ||
-              qGray(near[x]) < qMin(165, g - 48) ||
-              qGray(near[qMin(w - 1, x + radius)]) < qMin(165, g - 48)) {
+          if (qGray(near[qMax(0, x - radius)]) < (mode == 4 ? qMin(70, g - 40)
+                                                  : mode >= 2
+                                                      ? qMin(98, g - 60)
+                                                      : qMin(165, g - 48)) ||
+              qGray(near[x]) < (mode == 4   ? qMin(70, g - 40)
+                                : mode >= 2 ? qMin(98, g - 60)
+                                            : qMin(165, g - 48)) ||
+              qGray(near[qMin(w - 1, x + radius)]) <
+                  (mode == 4   ? qMin(70, g - 40)
+                   : mode >= 2 ? qMin(98, g - 60)
+                               : qMin(165, g - 48))) {
             dst[x] = 0;
             projection[y]++;
             break;
@@ -243,41 +455,229 @@ struct Reader {
       if (best)
         rows << box;
     }
+    // If glare merged multiple rows, inspect the measured bottom subtitle band.
+    if (neural && !binary && rows.isEmpty()) {
+      int y = H * 887 / 1000 - out.roi.top(), ht = H * 30 / 1000;
+      int l = w, r = 0, hits = 0;
+      for (int x = w / 2; x >= 0; --x) {
+        bool found = false;
+        for (int u : {x, w - 1 - x}) {
+          int count = 0;
+          for (int v = y; v < y + ht; v++)
+            count += !mask.constScanLine(v)[u];
+          if (count >= qMax(3, ht / 8)) {
+            found = true;
+            l = qMin(l, u);
+            r = qMax(r, u);
+            hits++;
+          }
+        }
+        if (w / 2 - x > qMax(w / 2 - l, r - w / 2) + ht)
+          break;
+      }
+      if (hits > ht && r - l >= ht && qAbs(l + r - w) < ht * 2)
+        rows << QRect(l, y, r - l + 1, ht);
+    }
     QStringList parts;
+    QList<QRect> textBoxes;
+    QList<int> confidence;
     for (auto box : rows.last(qMin(3, int(rows.size())))) {
       out.boxes << box.translated(out.roi.topLeft());
-      auto line = mask.copy(box).scaledToHeight(42, Qt::SmoothTransformation);
-      QImage pad(line.width() + 32, 58, QImage::Format_Grayscale8);
-      pad.fill(255);
-      {
-        QPainter p(&pad);
-        p.drawImage(16, 8, line);
+      auto input = mask.copy(box);
+      if (mode >= 2) {
+        for (int y = 0; y < box.height(); y++) {
+          auto dst = input.scanLine(y);
+          auto src = (const QRgb *)img.constScanLine(y + box.y()) + box.x();
+          for (int x = 0; x < box.width(); x++)
+            if (!dst[x])
+              dst[x] = qBound(0,
+                              mode == 4 ? 255 - qGray(src[x])
+                                        : 255 - (qGray(src[x]) - 65) * 3 / 2,
+                              220);
+        }
       }
-      api.SetImage(pad.bits(), pad.width(), pad.height(), 1,
-                   pad.bytesPerLine());
-      std::unique_ptr<char[]> raw(api.GetUTF8Text());
-      if (!raw) {
-        out.error = "Tesseract 返回空指针";
-        continue;
+      QString s;
+      if (neural) {
+        if (box.height() < H / 92 || box.height() > H / 23)
+          continue;
+        auto expanded = box.adjusted(-6, -3, 6, 3).intersected(img.rect());
+        auto reply =
+            engine().read(binary ? mask.copy(expanded) : img.copy(expanded));
+        if (reply.size() < 2) {
+          out.error = "增强识别不可用";
+          continue;
+        }
+        out.ocr = reply[1].toInt();
+        if (out.ocr < 52)
+          continue;
+        s = reply[0].toString().simplified();
+      } else {
+        auto line = input.scaledToHeight(mode == 2   ? 54
+                                         : mode == 3 ? 33
+                                                     : 42,
+                                         Qt::SmoothTransformation);
+        QImage pad(line.width() + 32, line.height() + 16,
+                   QImage::Format_Grayscale8);
+        pad.fill(255);
+        {
+          QPainter p(&pad);
+          p.drawImage(16, 8, line);
+        }
+        api.SetImage(pad.bits(), pad.width(), pad.height(), 1,
+                     pad.bytesPerLine());
+        std::unique_ptr<char[]> raw(api.GetUTF8Text());
+        if (!raw) {
+          out.error = "Tesseract 返回空指针";
+          continue;
+        }
+        s = QString::fromUtf8(raw.get()).simplified();
+        out.ocr = api.MeanTextConf();
       }
-      QString s = QString::fromUtf8(raw.get()).simplified();
-      out.ocr = api.MeanTextConf();
       s.remove(QRegularExpression("^.{1,10}[:：]"));
       s.remove(QRegularExpression("[^一-龥]"));
-      if (!s.isEmpty())
+      if (!s.isEmpty()) {
         parts << s;
+        textBoxes << box.translated(out.roi.topLeft());
+        confidence << out.ocr;
+      }
     }
     out.zh = parts.join(" / ");
-    auto all = match(parts.join(""));
-    if (!all.isEmpty())
-      return all;
-    QStringList lines;
-    for (auto part : parts) {
-      auto en = match(part);
-      if (!en.isEmpty())
-        lines << en;
+    // Prefer adjacent wrapped lines, ignoring unrelated HUD text.
+    QString winner;
+    int peak = -1, sim = 0, conf = 0;
+    QList<QRect> chosen;
+    for (int i = 0; i < parts.size(); ++i) {
+      QString phrase;
+      int quality = 0;
+      for (int j = i; j < parts.size(); ++j) {
+        if (j > i && textBoxes[j].top() - textBoxes[j - 1].bottom() > H / 22)
+          break;
+        phrase += parts[j];
+        quality += confidence[j];
+        int mean = quality / (j - i + 1);
+        if (phrase.size() <= 3 &&
+            (i != j || mean < 55 ||
+             qAbs(textBoxes[i].center().x() - W / 2) > H / 14 ||
+             textBoxes[i].top() < H * 80 / 100 || textBoxes[i].width() > H / 5))
+          continue;
+        auto consider = [&](QString key) {
+          out.similarity = 0;
+          if ((neural ? mean >= 82 : mean >= 90) && key.size() >= 2 &&
+              extra.contains(key)) {
+            if (peak < 100 + mean / 5 + qMin(30, int(key.size() * 3))) {
+              peak = 100 + mean / 5 + qMin(30, int(key.size() * 3));
+              winner = extra.value(key);
+              conf = mean;
+              sim = 100;
+              chosen = textBoxes.mid(i, j - i + 1);
+            }
+            return;
+          }
+          auto en = match(key);
+          if (en.isEmpty())
+            return;
+          int rank = out.similarity + qMin(30, int(key.size()) * 3) + mean / 5;
+          if (rank > peak) {
+            winner = en;
+            peak = rank;
+            sim = out.similarity;
+            conf = mean;
+            chosen = textBoxes.mid(i, j - i + 1);
+          }
+        };
+        consider(phrase);
+        auto stripped = phrase;
+        stripped.remove(QRegularExpression(
+            "^(杰森|露西娅|露西亚|本地人|警察|路人|电台主持人)"));
+        if (stripped != phrase && stripped.size() >= 4)
+          consider(stripped);
+      }
     }
-    return lines.join("\n");
+    if (parts.size() == 2 && chosen.size() == 1 &&
+        textBoxes[1].top() - textBoxes[0].bottom() <= H / 22) {
+      auto first = dict.value(parts[0]), second = dict.value(parts[1]);
+      if (!first.isEmpty() && !second.isEmpty() && parts[0].size() >= 4 &&
+          parts[1].size() >= 4) {
+        winner = first + "\n" + second;
+        chosen = textBoxes;
+        sim = 100;
+        conf = (confidence[0] + confidence[1]) / 2;
+      }
+    }
+    if (neural && winner.isEmpty() && !parts.isEmpty() && parts.size() <= 2) {
+      QString zh = parts.join("");
+      int avg = std::accumulate(confidence.begin(), confidence.end(), 0) /
+                confidence.size();
+      auto box = textBoxes.last();
+      if (zh.size() >= 3 && zh.size() <= 75 && avg >= 85 && avg > guess.ocr &&
+          box.top() > H * 82 / 100 && box.top() < H * 93 / 100 &&
+          qAbs(box.center().x() - W / 2) < H / 12 &&
+          (parts.size() == 1 ||
+           textBoxes.last().top() - textBoxes.first().bottom() < H / 23)) {
+        guess = out;
+        guess.ocr = avg;
+        guess.zh = zh;
+        guess.boxes = textBoxes;
+        guess.similarity = 0;
+      }
+    }
+    out.similarity = sim;
+    if (peak >= 0) {
+      out.ocr = conf;
+      out.boxes = chosen;
+    }
+    return winner;
+  }
+};
+
+class CaptionLabel : public QLabel {
+public:
+  using QLabel::QLabel;
+  int normalSize = 24;
+  int alpha = 128;
+
+  void fit(const QString &s, int width, int height, int available) {
+    setText(s);
+    QFont f("Noto Sans");
+    f.setWeight(QFont::DemiBold);
+    int limit = width * 80 / 100;
+    // The bottom of the Chinese baseline is about 91.3% of a 16:9 frame.
+    int budget = qMax(height / 23, available);
+    int pad = qMax(3, height / 240);
+    QRect bounds;
+    for (int px = qMax(13, height * normalSize / 1080); px >= 10; --px) {
+      f.setPixelSize(px);
+      QFontMetrics fm(f);
+      bounds = fm.boundingRect(QRect(0, 0, limit - 40, 10000),
+                               Qt::AlignHCenter | Qt::TextWordWrap, s);
+      if (bounds.height() + 2 * pad <= budget && bounds.width() <= limit - 40)
+        break;
+    }
+    setFont(f);
+    setFixedSize(qMin(limit, bounds.width() + 40),
+                 qMin(height - 12, bounds.height() + 2 * pad));
+  }
+
+protected:
+  void paintEvent(QPaintEvent *) override {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    p.setCompositionMode(QPainter::CompositionMode_Source);
+    p.fillRect(rect(), Qt::transparent);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, alpha));
+    p.drawRoundedRect(QRectF(rect()), 7, 7);
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    p.setFont(font());
+    const auto r = rect().adjusted(12, 0, -12, 0);
+    int flags = Qt::AlignCenter | Qt::TextWordWrap;
+    p.setPen(QColor(0, 0, 0, 195));
+    for (auto d : {QPoint(-1, 0), QPoint(1, 0), QPoint(0, -1), QPoint(0, 1),
+                   QPoint(0, 2)})
+      p.drawText(r.translated(d), flags, text());
+    p.setPen(QColor(250, 250, 247, 255));
+    p.drawText(r, flags, text());
   }
 };
 int main(int argc, char **argv) {
@@ -354,9 +754,10 @@ int main(int argc, char **argv) {
     }
     return n == 3 ? 0 : 1;
   }
-  QLabel overlay(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
-                              Qt::WindowTransparentForInput |
-                              Qt::WindowDoesNotAcceptFocus | Qt::Tool);
+  CaptionLabel overlay(nullptr, Qt::FramelessWindowHint |
+                                    Qt::WindowStaysOnTopHint |
+                                    Qt::WindowTransparentForInput |
+                                    Qt::WindowDoesNotAcceptFocus | Qt::Tool);
   overlay.setAttribute(Qt::WA_TranslucentBackground);
   overlay.setAttribute(Qt::WA_ShowWithoutActivating);
   overlay.setTextFormat(Qt::PlainText);
@@ -364,11 +765,10 @@ int main(int argc, char **argv) {
   overlay.setAlignment(Qt::AlignCenter);
   auto screen = app.primaryScreen();
   int h = screen->size().height();
-  overlay.setFixedWidth(qMin(screen->size().width() * 8 / 10, h * 13 / 10));
-  overlay.setStyleSheet(
-      QString("QLabel{background:rgba(8,10,14,202);color:#fff9ee;font:600 %1px "
-              "'Noto Sans';padding:6px 16px;border-radius:8px;}")
-          .arg(qMax(16, h / 42)));
+  QSettings prefs(path + "/appearance.ini", QSettings::IniFormat);
+  overlay.normalSize = qBound(16, prefs.value("size", 24).toInt(), 24);
+  overlay.alpha = qBound(0, prefs.value("gameAlpha", 128).toInt(), 255);
+  QList<int> samples;
   overlay.winId();
   if (app.platformName() == "wayland") {
     using L = LayerShellQt::Window;
@@ -376,16 +776,27 @@ int main(int argc, char **argv) {
     layer->setScreen(screen);
     layer->setLayer(L::LayerOverlay);
     layer->setAnchors(L::AnchorBottom);
-    layer->setMargins({0, 0, 0, h * 29 / 100});
+    layer->setMargins({0, 0, 0, qMax(4, h / 180)});
     layer->setExclusiveZone(-1);
     layer->setKeyboardInteractivity(L::KeyboardInteractivityNone);
   }
-  auto show = [&](QString s) {
-    overlay.setText(s);
-    overlay.adjustSize();
-    overlay.resize(overlay.width(), overlay.heightForWidth(overlay.width()));
-    overlay.move((screen->size().width() - overlay.width()) / 2,
-                 h * 71 / 100 - overlay.height());
+  int margin = -1;
+  auto show = [&](const QString &s, int bottomPermille = 913) {
+    int safe = qMax(4, h / 180);
+    int topWanted = h * (bottomPermille + 7) / 1000;
+    overlay.fit(s, screen->size().width(), h, h - topWanted - safe);
+    int top = qMax(0, qMin(h - safe - overlay.height(), topWanted));
+    int m = h - top - overlay.height();
+    if (m != margin) {
+      if (app.platformName() == "wayland")
+        LayerShellQt::Window::get(overlay.windowHandle())
+            ->setMargins({0, 0, 0, m});
+      else
+        overlay.move(screen->geometry().left() +
+                         (screen->size().width() - overlay.width()) / 2,
+                     screen->geometry().top() + top);
+      margin = m;
+    }
     overlay.show();
   };
   if (demo) {
@@ -396,7 +807,30 @@ int main(int argc, char **argv) {
   QSystemTrayIcon tray(
       QIcon::fromTheme("preferences-desktop-locale",
                        app.style()->standardIcon(QStyle::SP_MediaPlay)));
+  QThreadPool ocrPool;
+  ocrPool.setMaxThreadCount(1);
+  ocrPool.setExpiryTimeout(-1);
+  auto preload =
+      QtConcurrent::run(&ocrPool, [&] { return r.engine().ask("P"); });
   QMenu menu;
+  auto sizes = menu.addMenu("英文字号");
+  auto group = new QActionGroup(sizes);
+  for (int px : {16, 18, 20, 22, 24}) {
+    auto item = sizes->addAction(QString("%1 px").arg(px));
+    group->addAction(item);
+    item->setCheckable(true);
+    item->setChecked(overlay.normalSize == px);
+    QObject::connect(item, &QAction::triggered, &app, [&, px] {
+      overlay.normalSize = px;
+      prefs.setValue("size", px);
+      prefs.sync();
+      if (overlay.isVisible())
+        show(overlay.text());
+    });
+  }
+  auto local = menu.addAction("词库未命中时使用离线翻译");
+  local->setCheckable(true);
+  local->setChecked(true);
   auto debug = menu.addAction("实时调试");
   debug->setCheckable(true);
   menu.addAction("退出双字幕", &app, &QApplication::quit);
@@ -429,15 +863,15 @@ int main(int argc, char **argv) {
       return;
     screen = target;
     h = screen->size().height();
-    overlay.setFixedWidth(qMin(screen->size().width() * 8 / 10, h * 13 / 10));
-    for (auto w : {&overlay, &panel}) {
+    margin = -1;
+    for (auto w : {static_cast<QLabel *>(&overlay), &panel}) {
       w->setScreen(screen);
       if (app.platformName() == "wayland")
         LayerShellQt::Window::get(w->windowHandle())->setScreen(screen);
     }
     if (app.platformName() == "wayland")
       LayerShellQt::Window::get(overlay.windowHandle())
-          ->setMargins({0, 0, 0, h * 29 / 100});
+          ->setMargins({0, 0, 0, qMax(4, h / 180)});
   });
   QElapsedTimer clock;
   clock.start();
@@ -447,7 +881,7 @@ int main(int argc, char **argv) {
   hide.setSingleShot(true);
   Result result;
   QSize size(0, 0);
-  int margin = h * 29 / 100;
+
   int frames = 0, previous = 0, processed = 0, hits = 0, invalid = 0;
   bool busy = false;
   QString error;
@@ -467,41 +901,190 @@ int main(int argc, char **argv) {
                                     : "change",
               next.similarity, (long long)next.boxes.size(),
               next.boxes.isEmpty() ? -1 : next.boxes.first().top());
+    if (next.alpha >= 0 && windowSource) {
+      samples << next.alpha;
+      if (samples.size() > 19)
+        samples.removeFirst();
+      auto sorted = samples;
+      std::sort(sorted.begin(), sorted.end());
+      int target = sorted[sorted.size() / 2];
+      if (samples.size() >= 5 && qAbs(target - overlay.alpha) >= 6) {
+        overlay.alpha = target;
+        overlay.update();
+        prefs.setValue("gameAlpha", target);
+        prefs.sync();
+      }
+      if (samples.size() <= 5 || samples.size() == 10 || processed % 50 == 0)
+        fprintf(stderr,
+                "Subtitle opacity: sample=%d median=%d applied=%d n=%lld\n",
+                next.alpha, target, overlay.alpha, (long long)samples.size());
+    }
     result = next;
     if (!next.en.isEmpty()) {
       hits++;
-      if (windowSource && !next.boxes.isEmpty() && size.height() > 0 &&
-          app.platformName() == "wayland") {
-        // A window stream excludes our overlay. Place it just above the first
-        // subtitle line.
-        int y = next.boxes.first().top();
-        int bottom = qBound(h * 9 / 100, h - y * h / size.height() + h / 65,
-                            h * 29 / 100);
-        if (qAbs(margin - bottom) > h / 100) {
-          margin = bottom;
-          LayerShellQt::Window::get(overlay.windowHandle())
-              ->setMargins({0, 0, 0, margin});
-        }
+      int bottom = 913;
+      if (!next.boxes.isEmpty() && size.height() > 0) {
+        int measured = (next.boxes.last().bottom() + 1) * 1000 / size.height();
+        // Keep a stable baseline for one or two lines and small OCR jitter.
+        if (measured > 915)
+          bottom = qMin(949, measured);
       }
       if (!overlay.isVisible() || overlay.text() != next.en)
-        show(next.en);
+        show(next.en, bottom);
       hide.start(750);
     }
   });
+  // PengVIn starts the actual game as a separate "pengvin title" process.
+  // Do not open the window picker while only the launcher is available.
+  QTimer gate;
+  bool selecting = false;
+  auto chooseNow = new QAction("立即选择窗口", &menu);
+  menu.insertAction(debug, chooseNow);
+  auto begin = [&] {
+    if (selecting)
+      return;
+    gate.stop();
+    selecting = true;
+    chooseNow->setEnabled(false);
+    tray.setToolTip("PengVIn 中英双字幕");
+    QTimer::singleShot(0, &cap, &Capture::start);
+  };
+  QObject::connect(chooseNow, &QAction::triggered, &app, begin);
+  bool bypass = app.arguments().contains("--window") ||
+                app.arguments().contains("--screen");
+  int titlePid = 0;
+  qint64 firstSeen = 0;
+  auto checkGame = [&] {
+    int pid = 0;
+    QDir proc("/proc");
+    for (const auto &name :
+         proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Unsorted)) {
+      if (!name.toInt())
+        continue;
+      QFile comm("/proc/" + name + "/comm");
+      if (!comm.open(QIODevice::ReadOnly) ||
+          comm.readLine().trimmed() != "pengvin")
+        continue;
+      QFile cmd("/proc/" + name + "/cmdline");
+      if (!cmd.open(QIODevice::ReadOnly))
+        continue;
+      auto args = cmd.read(4096).split('\0');
+      if (args.contains("title")) {
+        pid = name.toInt();
+        break;
+      }
+    }
+    if (pid != titlePid) {
+      titlePid = pid;
+      firstSeen = clock.elapsed();
+    }
+    if (!pid)
+      return;
+    const auto elapsed = clock.elapsed() - firstSeen;
+    if (elapsed < 1500)
+      return;
+    QFile log(
+        QStandardPaths::writableLocation(QStandardPaths::GenericStateLocation) +
+        "/PengVIn/runs/last.log");
+    // Avoid selecting the decorated window just before the fullscreen resize.
+    if (elapsed < 12000) {
+      QByteArray history;
+      if (log.open(QIODevice::ReadOnly))
+        history = log.read(4 * 1024 * 1024);
+      if (!history.contains("title window shown") ||
+          !history.contains("fullscreen=Some(true)"))
+        return;
+    }
+    begin();
+  };
+  QObject::connect(&gate, &QTimer::timeout, &app, checkGame);
+  if (bypass)
+    begin();
+  else {
+    tray.setToolTip("等待 PengVIn 游戏画面 · 右键可立即选择窗口");
+    tray.showMessage("双字幕正在等待游戏",
+                     "请先进入全屏。选窗时请选择游戏画面，勿选启动器。右"
+                     "键托盘可立即选窗。");
+    gate.start(750);
+    checkGame();
+  }
+  bool warned = false;
+  auto pickAgain = [&] {
+    if (!lock.isLocked())
+      return;
+    lock.unlock();
+    auto args = QStringList{"--window"};
+    if (debug->isChecked())
+      args << "--debug";
+    if (QProcess::startDetached(app.applicationFilePath(), args))
+      app.quit();
+    else {
+      lock.tryLock();
+      tray.showMessage("无法重新选择", "请退出双字幕后重新启动。");
+    }
+  };
+  auto again = new QAction("重新选择游戏窗口", &menu);
+  menu.insertAction(debug, again);
+  again->setEnabled(false);
+  QObject::connect(again, &QAction::triggered, &app, pickAgain);
+  bool recovering = false;
+  int resizeToken = 0;
   QObject::connect(&cap, &Capture::videoFrame, &app, [&](const QImage &frame) {
     if (frame.isNull()) {
       invalid++;
       return;
     }
+    if (frames == 0) {
+      again->setEnabled(true);
+      fprintf(stderr, "First frame %dx%d\n", frame.width(), frame.height());
+    }
+    if (windowSource && !warned && frame.size() == QSize(1360, 860)) {
+      warned = true;
+      QTimer::singleShot(0, &app, [&] {
+        auto result = QMessageBox::warning(
+            nullptr, "PengVIn 双字幕",
+            "当前共享的是 1360×860 窗口，与 PengVIn "
+            "启动器尺寸一致。请重选有实际游戏画面的窗口。如果游戏本身使用这个尺"
+            "寸，点忽略。",
+            QMessageBox::Retry | QMessageBox::Ignore, QMessageBox::Retry);
+        if (result == QMessageBox::Retry)
+          pickAgain();
+      });
+    }
+    if (windowSource && frames > 0 && size != frame.size()) {
+      int token = ++resizeToken;
+      int count = frames;
+      QTimer::singleShot(5500, &app, [&, token, count] {
+        if (token != resizeToken || recovering || !error.isEmpty() ||
+            frames - count >= 16)
+          return;
+        recovering = true;
+        fprintf(stderr,
+                "Window resized, only %d frames in 5.5 s; reselecting\n",
+                frames - count);
+        tray.showMessage("游戏窗口尺寸改变",
+                         "视频流已停滞，请重新选择全屏游戏画面。");
+        QTimer::singleShot(600, &app, pickAgain);
+      });
+    }
     frames++;
     arrival = clock.elapsed();
     size = frame.size();
-    if (busy || arrival - last < 150)
+    if (busy || arrival - last < 115)
       return;
     busy = true;
     last = arrival;
     auto img = frame.copy();
-    watcher.setFuture(QtConcurrent::run([&r, img] { return r.process(img); }));
+    if (!windowSource && overlay.isVisible()) {
+      int top = (h - margin - overlay.height()) * img.height() / h;
+      QPainter p(&img);
+      p.fillRect(0, top, img.width(), img.height() - top, Qt::black);
+    }
+    bool fallback = local->isChecked();
+    watcher.setFuture(QtConcurrent::run(&ocrPool, [&r, img, fallback] {
+      r.allowMT = fallback;
+      return r.process(img);
+    }));
   });
   QObject::connect(&cap, &Capture::errorOccurred, &app, [&](QString message) {
     error = message;
@@ -538,6 +1121,10 @@ int main(int argc, char **argv) {
       why = "无法映射 PipeWire 视频缓冲区";
     if (arrival >= 0)
       status.prepend(windowSource ? "窗口 " : "屏幕 ");
+    if (!selecting) {
+      status = "等待游戏窗口";
+      why = "进入游戏后自动选窗 · 右键托盘可立即选择";
+    }
     auto roi = result.roi;
     QString info =
         QString(
@@ -580,9 +1167,12 @@ int main(int argc, char **argv) {
               overlay.windowHandle()->isExposed(), qPrintable(why));
   });
   monitor.start(250);
-  QTimer::singleShot(0, &cap, &Capture::start);
+
   int rc = app.exec();
 
   watcher.waitForFinished();
+  preload.waitForFinished();
+  auto shutdown = QtConcurrent::run(&ocrPool, [] { Reader::engine().close(); });
+  shutdown.waitForFinished();
   return rc;
 }
