@@ -1,6 +1,6 @@
-# GTA6 中英双字幕助手 · PengVIn Linux 版
+# GTA VI（GTA6）中英双字幕助手 · PengVIn 启动器 Linux 版
 
-**PengVIn DualCaption · 保留游戏原有的简体中文字幕，在下方补一行英文。字幕表里查不到的对白，也能在本机翻译。**
+**PengVIn DualCaption** 为通过 **PengVIn 启动器**运行的《Grand Theft Auto VI》（GTA 6）添加英文字幕。英文显示在原有简体中文字幕下方，字幕表里查不到的对白也能在本机翻译。
 
 [下载安装包](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.0) · [快速开始](#快速开始) · [本地字幕表](#本地字幕表) · [测试与限制](#测试与限制) · [数据与隐私](#数据与隐私) · [Windows 版](https://github.com/zhouxiang12138-dotcom/GTA6-Chinese-English-Subtitles)
 
@@ -42,9 +42,9 @@ sha256sum -c SHA256SUMS && bash PengVIn-dualcaption-1.0.0-linux-x86_64.sh
 
 ### 2. 选择游戏窗口
 
-1. 在游戏内打开**简体中文字幕**，先切换到准备使用的全屏或无边框模式。
+1. 通过 **PengVIn 启动器**启动 **GTA VI**，在游戏内打开**简体中文字幕**，先切换到准备使用的全屏或无边框模式。
 2. 从 KDE 应用菜单打开 **PengVIn 中英双字幕**。程序会等待游戏画面就绪，也可右键托盘图标选择「立即选择窗口」。
-3. 在 KDE 共享对话框中选择**正在显示游戏画面的窗口**，避开启动器和虚拟显示器。出现中文对白时，英文会显示在下方。
+3. 在 KDE 共享对话框中选择**正在显示游戏画面的窗口**，避开 PengVIn 启动器窗口和虚拟显示器。出现中文对白时，英文会显示在下方。
 
 ### 3. 调整与排查
 
