@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=PengVIn 中英双字幕
+Comment=选择游戏窗口，在中文字幕上方显示对应英文
+Exec="@CAPTIONS@"
+Icon=preferences-desktop-locale
+Terminal=false
+Categories=Game;
+Actions=Preview;
+
+[Desktop Action Preview]
+Name=预览英文字幕位置
+Exec="@CAPTIONS@" --demo

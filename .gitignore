@@ -1,0 +1,12 @@
+/captions
+/captions.new
+/run.lock
+/index.tsv
+*.traineddata
+*.db*
+*.log
+*.tsv
+*.desktop
+*.tar.gz
+__pycache__/
+.env*
