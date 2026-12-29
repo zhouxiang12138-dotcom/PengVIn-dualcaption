@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# PengVIn-dualcaption online installer for Arch Linux / CachyOS, KDE Wayland.
+set -Eeuo pipefail
+umask 077
+version='@VERSION@'
+digest='@SHA256@'
+title="PengVIn 双字幕 $version"
+base="${XDG_DATA_HOME:-$HOME/.local/share}/pengvin-dualcaption-release"
+log="${XDG_STATE_HOME:-$HOME/.local/state}/pengvin-dualcaption-install.log"
+self=$(realpath "$0")
+gui=false
+if [[ ${1:-} != --yes && -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v kdialog >/dev/null; then gui=true; fi
+fail() {
+  printf '%s\n' "$1" >&2
+  if $gui; then kdialog --title "$title" --error "$1" || :; fi
+  exit 1
+}
+[[ $EUID != 0 ]] || fail "请用普通用户运行，不要对安装器使用 sudo。"
+[[ $(uname -m) == x86_64 && -f /etc/arch-release && -x /usr/bin/pacman ]] || fail "仅支持 x86_64 的 Arch Linux 和 CachyOS。"
+[[ $base == /* ]] || fail "需要绝对路径作为安装目录。"
+mkdir -p "$base" "$(dirname "$log")"
+exec 9>"$base/.install.lock"
+flock -n 9 || fail "已有安装器正在运行。"
+if [[ -e $base/app || -L $base/app ]]; then
+  [[ -f $base/app/.pengvin-release && ! -L $base/app ]] || fail "安装目录中已有其他文件，已停止。"
+  if [[ -f $base/app/run.lock ]] && kill -0 "$(head -1 "$base/app/run.lock")" 2>/dev/null; then
+    fail "请先从系统托盘退出旧版双字幕，再重新运行安装器。"
+  fi
+fi
+packages=(gcc pkgconf qt6-base layer-shell-qt tesseract gstreamer gst-plugins-base-libs gst-plugin-pipewire xdg-desktop-portal-kde noto-fonts-cjk curl tar gzip)
+missing=()
+for package in "${packages[@]}"; do
+  pacman -Q "$package" >/dev/null 2>&1 || missing+=("$package")
+done
+message="安装到 $base
+首次安装需联网下载约 200 MB，建议预留 1.5 GB。程序在本机编译，运行时离线识别和翻译。"
+if (( ${#missing[@]} )); then
+  message+="
+将通过 pacman 安装缺少的系统依赖，需管理员授权：${missing[*]}"
+fi
+if $gui; then
+  kdialog --title "$title" --yesno "$message" || exit 0
+elif [[ ${1:-} != --yes ]]; then
+  [[ -t 0 ]] || fail "请在终端中使用 bash 运行安装包。"
+  read -r -p "$message 继续？[y/N] " reply; [[ $reply == [yY] ]] || exit 0
+fi
+stage=$(mktemp -d "$base/.install.XXXXXXXX")
+old="$stage/old"
+progress=''
+cleanup(){
+  if [[ -n $progress ]]; then qdbus6 "$service" "$object" close >/dev/null 2>&1 || :; fi
+  if [[ -d $old && ! -e $base/app ]]; then mv "$old" "$base/app" || return; fi
+  rm -rf -- "$stage"
+}
+trap cleanup EXIT
+step="初始化"
+trap 'trap - ERR; fail "$step 失败。请检查网络及系统依赖。日志位于 $log"' ERR
+: > "$log"
+if $gui && command -v qdbus6 >/dev/null; then
+  progress=$(kdialog --title "$title" --progressbar "准备安装" 100 9>&- || :)
+  read -r service object <<< "$progress"
+fi
+report(){
+  step="$2"
+  echo "[$1%] $step" | tee -a "$log"
+  if [[ -n $progress ]]; then
+    qdbus6 "$service" "$object" Set '' value "$1" >/dev/null 2>&1 || :
+    qdbus6 "$service" "$object" setLabelText "$step" >/dev/null 2>&1 || :
+  fi
+}
+report 5 "核对安装包"
+mkdir "$stage/app"
+sed '1,/^__PENGVIN_PAYLOAD__$/d' "$self" | base64 -d > "$stage/files.gz"
+echo "$digest  $stage/files.gz" | sha256sum -c - >> "$log"
+if (( ${#missing[@]} )); then
+  report 10 "安装系统依赖"
+  if $gui; then
+    /usr/bin/pkexec /usr/bin/pacman -S --needed --noconfirm "${missing[@]}" >>"$log" 2>&1
+  else
+    sudo /usr/bin/pacman -S --needed --noconfirm "${missing[@]}"
+  fi
+fi
+cd "$stage/app"
+tar -xzf "$stage/files.gz"
+report 15 "编译字幕程序"
+bash build.sh >>"$log" 2>&1
+fetch(){
+  curl --proto '=https' -fLsS --retry 2 --connect-timeout 20 --max-time 240 "$1" -o "$2" 2>>"$log"
+  echo "$3  $2" | sha256sum -c - >>"$log"
+}
+report 30 "准备简体中文识别数据"
+fetch https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/chi_sim.traineddata chi_sim.traineddata a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730
+report 40 "下载独立 Python 运行环境"
+fetch https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz python.tar.gz 482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad
+tar -xzf python.tar.gz
+rm python.tar.gz
+report 55 "安装离线识别及翻译模型，可能需要几分钟"
+cp packaging/linux-x86_64.lock offline/requirements.txt
+export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_CONFIG_FILE=/dev/null PYTHONNOUSERSITE=1
+unset PYTHONPATH PYTHONHOME VIRTUAL_ENV PIP_TARGET PIP_USER PIP_REQUIRE_VIRTUALENV
+python/bin/python3 -I offline/setup.py >>"$log" 2>&1
+# Replace the setup-only venv with a relocatable standalone runtime.
+mv offline/python "$stage/setup-venv"
+mv python offline/python
+report 85 "测试中文识别和离线翻译"
+cp example.txt index.tsv
+QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 timeout 45 ./captions --test >>"$log" 2>&1
+printf 'T我们明天去公园。\n' | offline/python/bin/python3 -ISB offline/worker.py 2>>"$log" | grep -qE '[A-Za-z].*, 100\]'
+for item in index.tsv extra.tsv appearance.ini; do
+  for src in "$base/app" "$base" "${XDG_DATA_HOME:-$HOME/.local/share}/PengVIn-dualcaption"; do
+    if [[ -s "$src/$item" ]]; then cp "$src/$item" "$item"; break; fi
+  done
+done
+echo "$version" > .pengvin-release
+report 95 "创建 KDE 应用菜单和桌面快捷方式"
+offline/python/bin/python3 -ISB packaging/shortcuts.py "$base" >>"$log" 2>&1
+cd "$base"
+if [[ -d app ]]; then mv app "$old"; fi
+mv "$stage/app" app
+report 100 "安装完成"
+if $gui; then
+  kdialog --title "$title" --msgbox "已安装。请在应用菜单打开 PengVIn 中英双字幕，进入全屏游戏后选择游戏窗口。右键快捷方式可预览字幕或卸载。"
+fi
+exit 0

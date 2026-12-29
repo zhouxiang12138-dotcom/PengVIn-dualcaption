@@ -7,6 +7,27 @@
 - 用 Qt 6 和 LayerShellQt 绘制鼠标穿透、无键盘焦点的悬浮窗。1080p 默认 24px，长句自动换行、缩小，约 750 毫秒没有匹配后隐藏。
 - 共享游戏窗口时，程序根据多帧画面估算中文字幕的背景不透明度。首用从 50% 开始，样本充足后调整，字号和估算值保存在本地的 `appearance.ini`。
 
+## 安装发行版
+
+适用于 x86_64 的 Arch Linux 或 CachyOS，桌面环境为 KDE Plasma Wayland。在 [v1.0.0 发布页](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.0) 下载同一版本的安装脚本和 `SHA256SUMS`，在下载目录打开终端，运行以下命令。
+
+```bash
+sha256sum -c SHA256SUMS && bash PengVIn-dualcaption-1.0.0-linux-x86_64.sh
+```
+
+请用普通用户运行。安装器只在缺少系统依赖时请求管理员授权。首次安装需联网下载约 200 MB，建议预留 1.5 GB 空间。安装器在本机编译，准备独立的 Python 3.12、识别和翻译模型，并执行自检。
+
+在 KDE 应用菜单打开「PengVIn 中英双字幕」，进入游戏后按提示选择游戏窗口。发行版含一条示例字幕和离线翻译功能，不附带游戏字幕库。自有的 `index.tsv` 和 `extra.tsv` 放在安装目录中，重启程序后生效。
+
+- 默认安装目录为 `~/.local/share/pengvin-dualcaption-release/app`。若设置了 `XDG_DATA_HOME`，以该目录替代 `~/.local/share`。
+- 更新前从托盘退出程序，再运行安装器。会保留已有字幕表与 `appearance.ini`。首次安装也会尝试从同级 `PengVIn-dualcaption` 目录复制这些文件。
+- 卸载时从托盘退出，右键应用快捷方式选择「卸载双字幕」。也可以运行下方命令。字幕表和外观设置保留在安装目录的上一级。
+- 安装失败时查看 `${XDG_STATE_HOME:-$HOME/.local/state}/pengvin-dualcaption-install.log`。
+
+```bash
+bash "${XDG_DATA_HOME:-$HOME/.local/share}/pengvin-dualcaption-release/app/packaging/uninstall.sh"
+```
+
 ## 构建和预览
 
 目标环境为 CachyOS 或 Arch Linux、KDE Plasma Wayland、PipeWire、WirePlumber 和 KDE 桌面门户。请在可写的仓库根目录执行以下命令。
