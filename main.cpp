@@ -2,9 +2,10 @@
 #include <QtConcurrent>
 
 #include "alpha.h"
-#include "subtitleframe.h"
 #include "capture.h"
 #include "capture.moc"
+#include "phraseindex.h"
+#include "subtitleframe.h"
 #include <QtWidgets>
 #include <tesseract/baseapi.h>
 struct Result {
@@ -14,11 +15,21 @@ struct Result {
   QList<QRect> boxes;
   int ocr = -1, similarity = 0, ms = 0;
   quint64 hash = 0;
-  bool black = false;
+  bool black = false, cached = false, translated = false;
 };
 struct Engine {
   QProcess proc;
-  bool attempted = false;
+  QElapsedTimer retry;
+  int failures = 0;
+  QJsonArray failed() {
+    if (proc.state() != QProcess::NotRunning) {
+      proc.kill();
+      proc.waitForFinished(500);
+    }
+    retry.restart();
+    failures = qMin(5, failures + 1);
+    return {};
+  }
   QString path = QCoreApplication::applicationDirPath() + "/offline";
   void close() {
     proc.closeWriteChannel();
@@ -29,28 +40,33 @@ struct Engine {
   }
   ~Engine() { close(); }
   QJsonArray ask(QByteArray data) {
+    if (failures && retry.elapsed() < (250 << (failures - 1)))
+      return {};
     int limit = 800;
     if (proc.state() == QProcess::NotRunning) {
-      if (attempted)
-        return {};
-      attempted = true;
+      if (proc.isOpen())
+        proc.readAllStandardOutput();
       limit = 6000;
       proc.setWorkingDirectory(path);
       proc.start(path + "/python/bin/python3", {"-ISB", path + "/worker.py"});
       if (!proc.waitForStarted(1500))
-        return {};
+        return failed();
     }
     QElapsedTimer t;
     t.start();
-    if (proc.write(data + "\n") < 0)
-      return {};
+    if (proc.write(data + "\n") != data.size() + 1)
+      return failed();
     while (!proc.canReadLine()) {
-      if (t.elapsed() >= limit || !proc.waitForReadyRead(limit - t.elapsed())) {
-        proc.kill();
-        return {};
-      }
+      int remaining = limit - int(t.elapsed());
+      if (remaining <= 0 || !proc.waitForReadyRead(remaining))
+        return failed();
     }
-    return QJsonDocument::fromJson(proc.readLine()).array();
+    auto reply = QJsonDocument::fromJson(proc.readLine()).array();
+    if (reply.size() < 2 || !reply[0].isString() || !reply[1].isDouble() ||
+        reply[1].toInt() < 0)
+      return failed();
+    failures = 0;
+    return reply;
   }
   QJsonArray read(const QImage &src) {
     auto strip = src.scaledToHeight(48, Qt::SmoothTransformation)
@@ -79,7 +95,7 @@ struct Reader {
 
   tesseract::TessBaseAPI api;
   QHash<QString, QString> dict;
-  QMultiHash<QString, QString> grams;
+  PhraseIndex grams;
   bool init() {
     QString path = QCoreApplication::applicationDirPath();
     if (api.Init(path.toUtf8(), "chi_sim"))
@@ -88,15 +104,22 @@ struct Reader {
     QFile f(path + "/index.tsv");
     if (!f.open(QIODevice::ReadOnly))
       return false;
-    while (!f.atEnd()) {
-      auto row = QString::fromUtf8(f.readLine()).trimmed().split('\t');
+    auto data = f.readAll();
+    auto fingerprint =
+        QCryptographicHash::hash(data, QCryptographicHash::Sha256);
+    dict.reserve(data.count('\n'));
+    QBuffer rows(&data);
+    rows.open(QIODevice::ReadOnly);
+    while (!rows.atEnd()) {
+      auto row = QString::fromUtf8(rows.readLine()).trimmed().split('\t');
       if (row.size() != 2)
         continue;
       auto k = row[0];
       dict.insert(k, row[1]);
-      for (int i = 0; i + 3 <= k.size(); i++)
-        grams.insert(k.mid(i, 3), k);
+      grams.keys << k;
     }
+    grams.build(path + "/.grams-v1", fingerprint);
+    data.clear();
     QFile supplementary(path + "/extra.tsv");
     if (supplementary.open(QIODevice::ReadOnly)) {
       while (!supplementary.atEnd()) {
@@ -109,7 +132,7 @@ struct Reader {
     return !dict.empty();
   }
   QString match(QString s) {
-    if (s.size() < 3 || s.size() > 120)
+    if (s.isEmpty() || s.size() > 120)
       return {};
     const auto exact = dict.value(s);
     if (!exact.isEmpty()) {
@@ -119,12 +142,7 @@ struct Reader {
     if (s.size() < 5)
       return {};
     QHash<QString, int> score;
-    for (int i = 0; i + 3 <= s.size(); i++) {
-      auto range = grams.equal_range(s.mid(i, 3));
-      for (auto it = range.first; it != range.second; ++it)
-        if (abs(it.value().size() - s.size()) <= 4)
-          score[it.value()]++;
-    }
+    grams.score(s, score);
     int best = 100, second = 100;
     QString hit;
     for (auto it = score.begin(); it != score.end(); ++it) {
@@ -188,44 +206,39 @@ struct Reader {
     }
     return {};
   }
-  // Only hold an already matched caption when the same glyph strokes remain.
-  // Store a binary edge pattern in memory, never the captured frame.
   Result previousMatch;
-  QList<QBitArray> strokes;
   QSize previousSize;
   QElapsedTimer matchedAt;
-  static QBitArray ink(const QImage &frame, QRect r) {
-    r = r.intersected(frame.rect().adjusted(2, 2, -2, -2));
-    QBitArray bits(r.width() * r.height());
-    int n = 0;
-    for (int y = r.top(); y <= r.bottom(); ++y) {
-      for (int x = r.left(); x <= r.right(); ++x, ++n) {
-        if (qGray(frame.pixel(x, y)) < 175)
+  QByteArray signature;
+  bool previousMT = false;
+  QList<QRect> detected, priorRows;
+  QByteArray rowInk, priorInk;
+  bool reusable(const SubtitleFrame &frame) const {
+    return !frame.black && previousMT == allowMT &&
+           previousSize == frame.size && matchedAt.isValid() &&
+           matchedAt.elapsed() < 550;
+  }
+  // Quantize possible glyphs throughout the crop, including new lines outside
+  // the old bounding boxes. Never persist captured pixels.
+  static QByteArray strokes(const QImage &image) {
+    int stride = (image.width() + 3) / 4;
+    QByteArray bits(stride * image.height(), 0);
+    for (int y = 0; y < image.height(); ++y) {
+      auto src = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+      auto dst = reinterpret_cast<uchar *>(bits.data() + stride * y);
+      for (int x = 0; x < image.width(); ++x) {
+        auto c = src[x];
+        int g = qGreen(c);
+        if (g < 82)
           continue;
-        if (qGray(frame.pixel(x - 2, y)) < 115 ||
-            qGray(frame.pixel(x + 2, y)) < 115 ||
-            qGray(frame.pixel(x, y - 2)) < 115 ||
-            qGray(frame.pixel(x, y + 2)) < 115)
-          bits.setBit(n);
+        int r = qRed(c), b = qBlue(c);
+        if ((qMin(r, b) >= 74 &&
+             std::max({r, g, b}) - std::min({r, g, b}) <= 40) ||
+            (r > 219 && b < 155) || (b > 219 && r < 155))
+          dst[x / 4] |= (1 + (g >= 175) + (g >= 226)) << (2 * (x % 4));
       }
     }
     return bits;
-  }
-  bool sameText(const SubtitleFrame &frame) {
-    if (strokes.isEmpty() || previousSize != frame.size ||
-        matchedAt.elapsed() > 3500)
-      return false;
-    for (int i = 0; i < strokes.size(); ++i) {
-      auto next =
-          ink(frame.image,
-              previousMatch.boxes.at(i).translated(-frame.roi.topLeft()));
-      const auto &old = strokes.at(i);
-      int overlap = (next & old).count(true);
-      if (overlap < 50 ||
-          overlap * 100 < 85 * qMax(next.count(true), old.count(true)))
-        return false;
-    }
-    return true;
   }
   Result process(const SubtitleFrame &frame) {
     QElapsedTimer t;
@@ -235,23 +248,39 @@ struct Reader {
       out.error = "视频帧转换失败或尺寸过小";
       return out;
     }
+    auto current = strokes(frame.image);
+    if (std::all_of(current.cbegin(), current.cend(),
+                    [](char v) { return v == 0; })) {
+      out.roi = frame.roi;
+      matchedAt.invalidate();
+      previousMatch = {};
+      lastGuess.clear();
+    } else if (reusable(frame) && current == signature) {
+      out = previousMatch;
+      out.cached = true;
+    } else {
+      out.roi = frame.roi;
+      detected.clear();
+      rowInk.clear();
+      out.en = scan(frame);
+      // Pending translations and failed engine calls must be retried.
+      if (out.cached) {
+        signature = std::move(current);
+      } else if (!out.en.isEmpty() && !engine().failures) {
+        priorRows = detected;
+        priorInk = rowInk;
+        previousMatch = out;
+        previousSize = frame.size;
+        previousMT = allowMT;
+        signature = std::move(current);
+        matchedAt.start();
+      } else {
+        matchedAt.invalidate();
+        previousMatch = {};
+      }
+    }
     out.black = frame.black;
     out.hash = frame.hash;
-    out.roi = frame.roi;
-    out.en = scan(frame);
-    if (!out.en.isEmpty()) {
-      strokes.clear();
-      previousMatch = out;
-      previousSize = frame.size;
-      matchedAt.start();
-      for (auto box : out.boxes)
-        strokes << ink(frame.image, box.translated(-frame.roi.topLeft()));
-    } else if (!out.black && sameText(frame)) {
-      out.en = previousMatch.en;
-      out.boxes = previousMatch.boxes;
-      out.error = "字形稳定，沿用上次匹配";
-    } else
-      strokes.clear();
     if (!out.en.isEmpty() && !out.boxes.isEmpty())
       out.alpha = captionAlpha(frame.image, out.boxes.last(), frame.size,
                                frame.roi.topLeft());
@@ -267,6 +296,10 @@ struct Reader {
     for (int mode : {-1, 0, -2, 4, -3, 2, 1, 3}) {
       out = initial;
       auto en = readLines(frame, mode);
+      if (out.cached) {
+        lastGuess = prev;
+        return en;
+      }
       if (!en.isEmpty()) {
         if (out.similarity >= 90 ||
             (out.zh.size() >= 9 && out.similarity >= 80))
@@ -277,11 +310,17 @@ struct Reader {
         }
       }
       if (mode == -1 && allowMT && !guess.zh.isEmpty() && prev == guess.zh &&
-          previousMatch.zh == guess.zh && previousMatch.error == "离线翻译") {
+          previousMatch.zh == guess.zh && previousMatch.translated) {
         out = guess;
+        out.translated = true;
         out.error = "离线翻译";
         lastGuess = guess.zh;
         return previousMatch.en;
+      }
+      if (mode == -1 && allowMT && pending.isEmpty() && !guess.zh.isEmpty() &&
+          (guess.ocr >= 96 || prev == guess.zh)) {
+        first = guess;
+        break;
       }
       if (mode == -1 || (first.zh.isEmpty() && !out.zh.isEmpty()))
         first = out;
@@ -297,11 +336,12 @@ struct Reader {
     if (allowMT && !guess.zh.isEmpty()) {
       lastGuess = guess.zh;
       out = guess;
-      if (prev == guess.zh) {
+      if (prev == guess.zh || guess.ocr >= 96) {
         auto reply = engine().ask("T" + guess.zh.toUtf8());
         if (reply.size() >= 2 && reply[1].toInt() > 0) {
           auto v = reply[0].toString().simplified();
           if (v.contains(QRegularExpression("[a-zA-Z]")) && v.size() < 350) {
+            out.translated = true;
             out.error = "离线翻译";
             out.similarity = 0;
             return v;
@@ -440,8 +480,11 @@ struct Reader {
             sum += col[x];
           }
         int width = r - l + 1;
-        if (width < H / 25 || qAbs(l + r - w) > qMax(w / 6, width / 2) ||
-            sum < width * ht / 18 || sum > width * ht * 3 / 4)
+        const bool single = width >= H / 64 && qAbs(l + r - w) < H / 18 &&
+                            ht >= H / 50 && top + out.roi.y() > H * 82 / 100;
+        if ((!single && width < H / 25) ||
+            qAbs(l + r - w) > qMax(w / 6, width / 2) || sum < width * ht / 18 ||
+            sum > width * ht * 3 / 4)
           continue;
         if (sum > best) {
           best = sum;
@@ -474,13 +517,37 @@ struct Reader {
       if (hits > ht && r - l >= ht && qAbs(l + r - w) < ht * 2)
         rows << QRect(l, y, r - l + 1, ht);
     }
+    // The surroundings may move even though the caption is identical.
+    // Reuse only if the first pass sees exactly the same rows and glyphs.
+    if (neural && !binary && mode == 0 && !rows.isEmpty()) {
+      detected = rows;
+      for (auto box : rows)
+        for (int y = box.top(); y <= box.bottom(); ++y)
+          rowInk.append(reinterpret_cast<const char *>(mask.constScanLine(y) +
+                                                       box.left()),
+                        box.width());
+      if (reusable(frame) && rows == priorRows && rowInk == priorInk &&
+          previousMatch.boxes.size() == rows.size()) {
+        bool aligned = true;
+        for (int i = 0; i < rows.size(); ++i)
+          aligned &=
+              previousMatch.boxes[i] == rows[i].translated(frame.roi.topLeft());
+        if (aligned) {
+          out = previousMatch;
+          out.cached = true;
+          return previousMatch.en;
+        }
+      }
+    }
     QStringList parts;
     QList<QRect> textBoxes;
     QList<int> confidence;
     for (auto box : rows.last(qMin(3, int(rows.size())))) {
       out.boxes << box.translated(out.roi.topLeft());
-      auto input = mask.copy(box);
-      if (mode >= 2) {
+      QImage input;
+      if (!neural)
+        input = mask.copy(box);
+      if (!neural && mode >= 2) {
         for (int y = 0; y < box.height(); y++) {
           auto dst = input.scanLine(y);
           auto src = (const QRgb *)img.constScanLine(y + box.y()) + box.x();
@@ -530,7 +597,9 @@ struct Reader {
         out.ocr = api.MeanTextConf();
       }
       s.remove(QRegularExpression("^.{1,10}[:：]"));
-      s.remove(QRegularExpression("[^一-龥]"));
+      s.remove(QRegularExpression("[^一-龥0-9A-Za-z]"));
+      if (!s.contains(QRegularExpression("[一-龥]")))
+        continue;
       if (!s.isEmpty()) {
         parts << s;
         textBoxes << box.translated(out.roi.topLeft());
@@ -539,6 +608,11 @@ struct Reader {
     }
     out.zh = parts.join(" / ");
     // Prefer adjacent wrapped lines, ignoring unrelated HUD text.
+    auto adjacent = [&](int j) {
+      auto a = textBoxes[j - 1], b = textBoxes[j];
+      return b.top() - a.bottom() <=
+             qMax(H / 22, 2 * qMax(a.height(), b.height()));
+    };
     QString winner;
     int peak = -1, sim = 0, conf = 0;
     QList<QRect> chosen;
@@ -546,7 +620,7 @@ struct Reader {
       QString phrase;
       int quality = 0;
       for (int j = i; j < parts.size(); ++j) {
-        if (j > i && textBoxes[j].top() - textBoxes[j - 1].bottom() > H / 22)
+        if (j > i && !adjacent(j))
           break;
         phrase += parts[j];
         quality += confidence[j];
@@ -558,7 +632,9 @@ struct Reader {
           continue;
         auto consider = [&](QString key) {
           out.similarity = 0;
-          if ((neural ? mean >= 82 : mean >= 90) && key.size() >= 2 &&
+          if (key.size() <= 2 && (!neural || mean < 90))
+            return;
+          if ((neural ? mean >= 82 : mean >= 90) && !key.isEmpty() &&
               extra.contains(key)) {
             if (peak < 100 + mean / 5 + qMin(30, int(key.size() * 3))) {
               peak = 100 + mean / 5 + qMin(30, int(key.size() * 3));
@@ -569,7 +645,11 @@ struct Reader {
             }
             return;
           }
-          auto en = match(key);
+          auto en = key.contains(QRegularExpression("[0-9A-Za-z]"))
+                        ? dict.value(key)
+                        : match(key);
+          if (!en.isEmpty() && !out.similarity)
+            out.similarity = 100;
           if (en.isEmpty())
             return;
           int rank = out.similarity + qMin(30, int(key.size()) * 3) + mean / 5;
@@ -589,27 +669,34 @@ struct Reader {
           consider(stripped);
       }
     }
-    if (parts.size() == 2 && chosen.size() == 1 &&
-        textBoxes[1].top() - textBoxes[0].bottom() <= H / 22) {
+    if (parts.size() == 2 && chosen.size() == 1 && adjacent(1)) {
       auto first = dict.value(parts[0]), second = dict.value(parts[1]);
-      if (!first.isEmpty() && !second.isEmpty() && parts[0].size() >= 4 &&
-          parts[1].size() >= 4) {
+      if (!first.isEmpty() && !second.isEmpty() && parts[0].size() >= 3 &&
+          parts[1].size() >= 3) {
         winner = first + "\n" + second;
         chosen = textBoxes;
         sim = 100;
         conf = (confidence[0] + confidence[1]) / 2;
       }
     }
+    if (neural && parts.size() == 2 && adjacent(1) && chosen.size() == 1 &&
+        qMin(confidence[0], confidence[1]) >= 90 &&
+        qAbs(textBoxes[0].center().x() - W / 2) < H / 12 &&
+        qAbs(textBoxes[1].center().x() - W / 2) < H / 12 && allowMT)
+      winner.clear();
     if (neural && winner.isEmpty() && !parts.isEmpty() && parts.size() <= 2) {
       QString zh = parts.join("");
       int avg = std::accumulate(confidence.begin(), confidence.end(), 0) /
                 confidence.size();
       auto box = textBoxes.last();
-      if (zh.size() >= 3 && zh.size() <= 75 && avg >= 85 && avg > guess.ocr &&
+      bool shortLine = zh.size() <= 2;
+      if (!zh.isEmpty() && zh.size() <= 75 && avg >= (shortLine ? 90 : 85) &&
+          avg > guess.ocr &&
+          (!shortLine || (parts.size() == 1 && box.width() < H / 6 &&
+                          qAbs(box.center().x() - W / 2) < H / 25)) &&
           box.top() > H * 82 / 100 && box.top() < H * 93 / 100 &&
           qAbs(box.center().x() - W / 2) < H / 12 &&
-          (parts.size() == 1 ||
-           textBoxes.last().top() - textBoxes.first().bottom() < H / 23)) {
+          (parts.size() == 1 || adjacent(1))) {
         guess = out;
         guess.ocr = avg;
         guess.zh = zh;
@@ -618,7 +705,7 @@ struct Reader {
       }
     }
     out.similarity = sim;
-    if (peak >= 0) {
+    if (!winner.isEmpty()) {
       out.ocr = conf;
       out.boxes = chosen;
     }
@@ -691,7 +778,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   Reader r;
-  if (!r.init()) {
+  if (!demo && !r.init()) {
     QMessageBox::critical(nullptr, "PengVIn",
                           "无法加载 chi_sim.traineddata 或 index.tsv，目录 " +
                               path);
@@ -880,13 +967,20 @@ int main(int argc, char **argv) {
 
   int frames = 0, previous = 0, processed = 0, hits = 0, invalid = 0;
   bool busy = false;
+  QSize submittedSize;
+  int misses = 0, reused = 0;
   QString error;
   double fps = 0;
   QObject::connect(&hide, &QTimer::timeout, &overlay, &QWidget::hide);
   QObject::connect(&watcher, &QFutureWatcher<Result>::finished, &app, [&] {
     busy = false;
     auto next = watcher.result();
+    if (submittedSize != size || !error.isEmpty() ||
+        clock.elapsed() - last > 500 ||
+        (!local->isChecked() && next.translated))
+      return;
     processed++;
+    reused += next.cached;
     if (next.hash != result.hash)
       changed = clock.elapsed();
     if (debug->isChecked() && next.en != result.en)
@@ -927,7 +1021,11 @@ int main(int argc, char **argv) {
       }
       if (!overlay.isVisible() || overlay.text() != next.en)
         show(next.en, bottom);
-      hide.start(750);
+      misses = 0;
+      hide.start(650);
+    } else if (next.black || ++misses >= 2) {
+      hide.stop();
+      overlay.hide();
     }
   });
   // PengVIn starts the actual game as a separate "pengvin title" process.
@@ -1066,9 +1164,10 @@ int main(int argc, char **argv) {
     frames++;
     arrival = clock.elapsed();
     size = frame.size();
-    if (busy || arrival - last < 115)
+    if (busy || arrival - last < (result.en.isEmpty() ? 95 : 75))
       return;
     busy = true;
+    submittedSize = size;
     last = arrival;
     int visibleRows = frame.height();
     if (!windowSource && overlay.isVisible())
@@ -1111,6 +1210,8 @@ int main(int argc, char **argv) {
                   : result.zh.isEmpty()     ? "未提取到汉字"
                   : result.en.isEmpty()     ? "词库未命中或候选不唯一"
                                             : "正常";
+    if (result.cached)
+      why = "字形未变，复用译文";
     if (invalid > 0 && arrival < 0)
       why = "无法映射 PipeWire 视频缓冲区";
     if (arrival >= 0)
@@ -1149,7 +1250,7 @@ int main(int argc, char **argv) {
             .arg(hits)
             .arg(processed)
             .arg(why);
-    panel.setText(info);
+    panel.setText(info + QString(" · 缓存 %1").arg(reused));
     if (tick)
       fprintf(stderr,
               "t=%lld frames=%d fps=%.1f %dx%d %s processed=%d hits=%d "

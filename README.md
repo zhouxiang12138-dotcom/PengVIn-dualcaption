@@ -2,7 +2,7 @@
 
 **PengVIn DualCaption** 为通过 **PengVIn 启动器**运行的《Grand Theft Auto VI》（GTA 6）添加英文字幕。英文显示在原有简体中文字幕下方，字幕表里查不到的对白也能在本机翻译。
 
-[下载安装包](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.1) · [快速开始](#快速开始) · [本地字幕表](#本地字幕表) · [测试与限制](#测试与限制) · [数据与隐私](#数据与隐私) · [Windows 版](https://github.com/zhouxiang12138-dotcom/GTA6-Chinese-English-Subtitles)
+[下载安装包](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.1.0) · [快速开始](#快速开始) · [本地字幕表](#本地字幕表) · [测试与限制](#测试与限制) · [数据与隐私](#数据与隐私) · [Windows 版](https://github.com/zhouxiang12138-dotcom/GTA6-Chinese-English-Subtitles)
 
 适用于 **Arch Linux / CachyOS x86_64 · KDE Plasma Wayland**，支持**简中 → 英文**。通过 KDE 屏幕共享读取 PengVIn 的游戏画面，无需修改游戏文件或注入进程。
 
@@ -20,7 +20,7 @@
 | 我们明天去公园。 | We'll go to the park tomorrow. | 离线引擎测试输出 |
 
 - **优先使用已有译文**。如果你有自己的中英字幕表，可以直接沿用。托盘中也可以关闭「词库未命中时使用离线翻译」。
-- **减少画面杂字干扰**。位置和置信度达标、连续两帧识别一致后，才把未命中的句子交给离线引擎。
+- **减少画面杂字干扰**。位置符合要求且 OCR 置信度达到 96 时，未命中的对白可直接翻译。较低置信度的候选仍需连续两帧一致。
 - **跟随原字幕排版**。1080p 下英文默认 24 px，长句自动换行或缩小。共享游戏窗口时，程序会根据多帧画面估算原字幕的背景不透明度。
 - **不抢游戏焦点**。字幕悬浮窗支持鼠标穿透，不接收键盘输入。约 750 毫秒没有匹配后自动隐藏。
 
@@ -30,10 +30,10 @@
 
 ### 1. 安装
 
-在 [v1.0.1 发布页](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.1) 的 **Assets** 下载 [Linux 安装脚本](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.0.1/PengVIn-dualcaption-1.0.1-linux-x86_64.sh) 和 [SHA256SUMS](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.0.1/SHA256SUMS)，放在同一目录。在该目录打开终端，用普通用户执行以下命令。
+在 [v1.1.0 发布页](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.1.0) 的 **Assets** 下载 [Linux 安装脚本](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.1.0/PengVIn-dualcaption-1.1.0-linux-x86_64.sh) 和 [SHA256SUMS](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.1.0/SHA256SUMS)，放在同一目录。在该目录打开终端，用普通用户执行以下命令。
 
 ```bash
-sha256sum -c SHA256SUMS && bash PengVIn-dualcaption-1.0.1-linux-x86_64.sh
+sha256sum -c SHA256SUMS && bash PengVIn-dualcaption-1.1.0-linux-x86_64.sh
 ```
 
 首次安装需联网下载约 **200 MB**，建议预留 **1.5 GB** 空间。安装器在本机编译程序，准备独立的 Python 3.12 环境、识别和翻译模型，并执行自检。只有缺少系统依赖时才会请求管理员授权。
@@ -80,6 +80,10 @@ python build_extra.py /path/to/story.db
 
 ## 测试与限制
 
+v1.1.0 增加短句和双行对白识别，保留汉字间的数字与英文字母。字幕字形稳定时复用译文，最多 550 毫秒后重新识别。画面变化、字幕增减行或切换翻译选项都可能提前触发识别。引擎超时后会结束卡住的进程，后续请求按 0.25 到 4 秒的退避间隔重试。
+
+新版在合成画面上测试了单字、双字、快速换句、两行独立对白、跨行长句和带编号的对白。极短句缺少语境，机器翻译可能不准确。下文的游戏窗口验证来自早期版本。
+
 v1.0.1 仅复制字幕区域，各轮识别共用同一份图像。黑屏和画面变化检测仍在整帧范围内稀疏采样。以 4K、每像素 4 字节、每秒处理 8.7 帧估算，送入识别线程的图像数据从 288.65 MB/s 降到 52.60 MB/s。此数值不含采样、格式转换和 OCR 开销。
 
 v1.0.0 安装自检在 **720p、1080p 和 1440p** 三种分辨率下都识别出了同一句合成对白。离线翻译、升级和卸载也通过了独立测试，升级与卸载后字幕表和外观设置的校验值保持一致。
@@ -118,6 +122,7 @@ g++ -std=c++20 -fPIC -I. tests/alpha.cpp -o /tmp/pengvin-alpha-test $(pkg-config
 | 文件 | 用途 |
 | --- | --- |
 | `index.tsv`、`extra.tsv` | 本地主表和补充字幕表 |
+| `.grams-v1` | 大型主表的本地索引缓存，主表变化或校验失败时自动重建，可删除 |
 | `appearance.ini` | 英文字号与背景不透明度估算值 |
 | `offline/` | 本地 Python 环境、识别与翻译模型 |
 
@@ -172,7 +177,7 @@ uv venv --python 3.12 --seed .venv
 .venv/bin/python offline/setup.py
 ```
 
-安装目录为 `offline/`，已有运行环境时脚本会停止，避免覆盖。未安装时仍可使用 Tesseract 和本地词库。识别结果需达到置信度和位置要求，连续两帧一致后才触发机器翻译。右键托盘可关闭这项功能。
+安装目录为 `offline/`，已有运行环境时脚本会停止，避免覆盖。未安装时仍可使用 Tesseract 和本地词库。识别结果需达到置信度和位置要求，置信度低于 96 的候选还需连续两帧一致。右键托盘可关闭这项功能。
 
 </details>
 
