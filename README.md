@@ -2,7 +2,7 @@
 
 **PengVIn DualCaption** 为通过 **PengVIn 启动器**运行的《Grand Theft Auto VI》（GTA 6）添加英文字幕。英文显示在原有简体中文字幕下方，字幕表里查不到的对白也能在本机翻译。
 
-[下载安装包](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.0) · [快速开始](#快速开始) · [本地字幕表](#本地字幕表) · [测试与限制](#测试与限制) · [数据与隐私](#数据与隐私) · [Windows 版](https://github.com/zhouxiang12138-dotcom/GTA6-Chinese-English-Subtitles)
+[下载安装包](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.1) · [快速开始](#快速开始) · [本地字幕表](#本地字幕表) · [测试与限制](#测试与限制) · [数据与隐私](#数据与隐私) · [Windows 版](https://github.com/zhouxiang12138-dotcom/GTA6-Chinese-English-Subtitles)
 
 适用于 **Arch Linux / CachyOS x86_64 · KDE Plasma Wayland**，支持**简中 → 英文**。通过 KDE 屏幕共享读取 PengVIn 的游戏画面，无需修改游戏文件或注入进程。
 
@@ -30,10 +30,10 @@
 
 ### 1. 安装
 
-在 [v1.0.0 发布页](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.0) 的 **Assets** 下载 [Linux 安装脚本](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.0.0/PengVIn-dualcaption-1.0.0-linux-x86_64.sh) 和 [SHA256SUMS](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.0.0/SHA256SUMS)，放在同一目录。在该目录打开终端，用普通用户执行以下命令。
+在 [v1.0.1 发布页](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/tag/v1.0.1) 的 **Assets** 下载 [Linux 安装脚本](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.0.1/PengVIn-dualcaption-1.0.1-linux-x86_64.sh) 和 [SHA256SUMS](https://github.com/zhouxiang12138-dotcom/PengVIn-dualcaption/releases/download/v1.0.1/SHA256SUMS)，放在同一目录。在该目录打开终端，用普通用户执行以下命令。
 
 ```bash
-sha256sum -c SHA256SUMS && bash PengVIn-dualcaption-1.0.0-linux-x86_64.sh
+sha256sum -c SHA256SUMS && bash PengVIn-dualcaption-1.0.1-linux-x86_64.sh
 ```
 
 首次安装需联网下载约 **200 MB**，建议预留 **1.5 GB** 空间。安装器在本机编译程序，准备独立的 Python 3.12 环境、识别和翻译模型，并执行自检。只有缺少系统依赖时才会请求管理员授权。
@@ -79,6 +79,8 @@ python build_extra.py /path/to/story.db
 </details>
 
 ## 测试与限制
+
+v1.0.1 仅复制字幕区域，各轮识别共用同一份图像。黑屏和画面变化检测仍在整帧范围内稀疏采样。以 4K、每像素 4 字节、每秒处理 8.7 帧估算，送入识别线程的图像数据从 288.65 MB/s 降到 52.60 MB/s。此数值不含采样、格式转换和 OCR 开销。
 
 v1.0.0 安装自检在 **720p、1080p 和 1440p** 三种分辨率下都识别出了同一句合成对白。离线翻译、升级和卸载也通过了独立测试，升级与卸载后字幕表和外观设置的校验值保持一致。
 

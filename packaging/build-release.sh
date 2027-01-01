@@ -10,7 +10,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # Explicit allowlist: no local subtitle tables, runtime files, logs or preferences.
 tar --format=gnu --sort=name --owner=0 --group=0 --mtime=@0 -cf - \
-  main.cpp alpha.h capture.h build.sh example.txt README.md LICENSE.DualCaption \
+  main.cpp subtitleframe.h alpha.h capture.h build.sh example.txt README.md LICENSE.DualCaption \
   build_index.py build_extra.py offline/{setup.py,worker.py,requirements.txt} \
   packaging/{linux-x86_64.lock,uninstall.sh,shortcuts.py} | gzip -n > "$tmp/files.gz"
 hash=$(sha256sum "$tmp/files.gz" | cut -d' ' -f1)

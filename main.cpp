@@ -2,6 +2,7 @@
 #include <QtConcurrent>
 
 #include "alpha.h"
+#include "subtitleframe.h"
 #include "capture.h"
 #include "capture.moc"
 #include <QtWidgets>
@@ -210,12 +211,14 @@ struct Reader {
     }
     return bits;
   }
-  bool sameText(const QImage &frame) {
-    if (strokes.isEmpty() || previousSize != frame.size() ||
+  bool sameText(const SubtitleFrame &frame) {
+    if (strokes.isEmpty() || previousSize != frame.size ||
         matchedAt.elapsed() > 3500)
       return false;
     for (int i = 0; i < strokes.size(); ++i) {
-      auto next = ink(frame, previousMatch.boxes.at(i));
+      auto next =
+          ink(frame.image,
+              previousMatch.boxes.at(i).translated(-frame.roi.topLeft()));
       const auto &old = strokes.at(i);
       int overlap = (next & old).count(true);
       if (overlap < 50 ||
@@ -224,30 +227,25 @@ struct Reader {
     }
     return true;
   }
-  Result process(QImage frame) {
+  Result process(const SubtitleFrame &frame) {
     QElapsedTimer t;
     t.start();
     out = Result{};
-    if (frame.isNull() || frame.height() < 240 || frame.width() < 100) {
+    if (frame.image.isNull()) {
       out.error = "视频帧转换失败或尺寸过小";
       return out;
     }
-    int high = 0;
-    for (int y = 0; y < frame.height(); y += 17)
-      for (int x = 0; x < frame.width(); x += 19) {
-        int v = qGray(frame.pixel(x, y));
-        high = qMax(high, v);
-        out.hash = out.hash * 131 + v;
-      }
-    out.black = high < 10;
+    out.black = frame.black;
+    out.hash = frame.hash;
+    out.roi = frame.roi;
     out.en = scan(frame);
     if (!out.en.isEmpty()) {
       strokes.clear();
       previousMatch = out;
-      previousSize = frame.size();
+      previousSize = frame.size;
       matchedAt.start();
       for (auto box : out.boxes)
-        strokes << ink(frame, box);
+        strokes << ink(frame.image, box.translated(-frame.roi.topLeft()));
     } else if (!out.black && sameText(frame)) {
       out.en = previousMatch.en;
       out.boxes = previousMatch.boxes;
@@ -255,11 +253,12 @@ struct Reader {
     } else
       strokes.clear();
     if (!out.en.isEmpty() && !out.boxes.isEmpty())
-      out.alpha = captionAlpha(frame, out.boxes.last());
-    out.ms = t.elapsed();
+      out.alpha = captionAlpha(frame.image, out.boxes.last(), frame.size,
+                               frame.roi.topLeft());
+    out.ms = (frame.prepareNs + t.nsecsElapsed()) / 1000000;
     return out;
   }
-  QString scan(QImage frame) {
+  QString scan(const SubtitleFrame &frame) {
     Result initial = out, first, weak;
     QString pending;
     guess = Result{};
@@ -314,21 +313,18 @@ struct Reader {
     }
     return {};
   }
-  QString readLines(QImage frame, int mode) {
+  QString readLines(const SubtitleFrame &frame, int mode) {
     const bool neural = mode < 0;
     const bool binary = mode == -3;
     if (neural)
       mode = mode == -1 ? 0 : 4;
     bool strict = mode == 1;
-    int H = frame.height(), W = frame.width(),
-        w = qMin(W * 76 / 100, H * 138 / 100);
-    if (H < 240 || w < 100)
+    const auto &img = frame.image;
+    const int H = frame.size.height(), W = frame.size.width(), w = img.width();
+    if (w < 100)
       return {};
-    auto img = frame.copy((W - w) / 2, H * 72 / 100, w, H * 24 / 100)
-                   .convertToFormat(QImage::Format_RGB32);
     QImage mask(img.size(), QImage::Format_Grayscale8);
     mask.fill(255);
-    out.roi = QRect((W - w) / 2, H * 72 / 100, w, img.height());
     QList<QRect> rows;
     QVector<int> projection(img.height());
     int radius = qMax(2, H / (mode == 4 ? 480 : 360));
@@ -723,7 +719,7 @@ int main(int argc, char **argv) {
         p.drawText(im.rect().adjusted(0, 0, 0, -h / 10),
                    Qt::AlignBottom | Qt::AlignHCenter, pair[0]);
         p.end();
-        auto v = r.scan(im);
+        auto v = r.process(prepareFrame(im)).en;
         total++;
         right += v == pair[1];
         wrong += !v.isEmpty() && v != pair[1];
@@ -747,7 +743,7 @@ int main(int argc, char **argv) {
                  Qt::AlignBottom | Qt::AlignHCenter, "我们现在就出发吧。");
       p.end();
       r.dict["我们现在就出发吧"] = "Let's head out now.";
-      auto v = r.scan(im);
+      auto v = r.process(prepareFrame(im)).en;
       qInfo() << h << v;
       if (v == "Let's head out now.")
         n++;
@@ -1074,16 +1070,14 @@ int main(int argc, char **argv) {
       return;
     busy = true;
     last = arrival;
-    auto img = frame.copy();
-    if (!windowSource && overlay.isVisible()) {
-      int top = (h - margin - overlay.height()) * img.height() / h;
-      QPainter p(&img);
-      p.fillRect(0, top, img.width(), img.height() - top, Qt::black);
-    }
+    int visibleRows = frame.height();
+    if (!windowSource && overlay.isVisible())
+      visibleRows = (h - margin - overlay.height()) * frame.height() / h;
+    auto sample = prepareFrame(frame, visibleRows);
     bool fallback = local->isChecked();
-    watcher.setFuture(QtConcurrent::run(&ocrPool, [&r, img, fallback] {
+    watcher.setFuture(QtConcurrent::run(&ocrPool, [&r, sample, fallback] {
       r.allowMT = fallback;
-      return r.process(img);
+      return r.process(sample);
     }));
   });
   QObject::connect(&cap, &Capture::errorOccurred, &app, [&](QString message) {

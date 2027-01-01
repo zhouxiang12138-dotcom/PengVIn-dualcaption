@@ -172,7 +172,7 @@ private slots:
       QImage view((const uchar *)GST_VIDEO_FRAME_PLANE_DATA(&frame, 0),
                   vi.width, vi.height, GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0),
                   rgb ? QImage::Format_RGBX8888 : QImage::Format_RGB32);
-      // The direct receiver copies only frames scheduled for OCR.
+      // The direct receiver samples the mapped frame and owns only the OCR crop.
       emit videoFrame(view);
       gst_video_frame_unmap(&frame);
     } else

@@ -3,19 +3,26 @@
 // Estimate the effective black overlay in the same RGB space as the captured
 // game window. Sample just inside and outside horizontal boundaries, away
 // from glyphs. Unlit or inconsistent frames carry no evidence.
-static int captionAlpha(const QImage &im, const QRect &box) {
-  const int H = im.height(), W = im.width(), unit = qMax(1, qRound(H / 1080.));
+static int captionAlpha(const QImage &im, const QRect &box, QSize original = {},
+                        QPoint origin = {}) {
+  if (!original.isValid())
+    original = im.size();
+  const QRect local = box.translated(-origin);
+  const int H = original.height(), W = original.width(),
+            unit = qMax(1, qRound(H / 1080.));
   if (box.width() < H / 12 || box.height() < H / 90 || box.height() > H / 23 ||
       qAbs(box.center().x() - W / 2) > H / 10 || box.top() < H * 79 / 100)
     return -1;
-  const int l = qMax(0, box.left() + box.width() / 12),
-            r = qMin(W - 1, box.right() - box.width() / 12);
+  const int l = qMax(0, local.left() + box.width() / 12),
+            r = qMin(im.width() - 1, local.right() - box.width() / 12);
+  if (r <= l)
+    return -1;
   const int step = qMax(1, (r - l) / 120);
   auto edge = [&](int y, int sign) {
     int peak = 0, good = 0;
     for (int off = 4 * unit; off <= H / 48; off++) {
       int b = y + sign * off;
-      if (b < 3 * unit || b >= H - 3 * unit)
+      if (b < 3 * unit || b >= im.height() - 3 * unit)
         continue;
       QList<int> drops;
       int lit = 0;
@@ -42,7 +49,7 @@ static int captionAlpha(const QImage &im, const QRect &box) {
     }
     return good >= 3 ? peak : -1;
   };
-  int top = edge(box.top(), -1), bottom = edge(box.bottom(), 1);
+  int top = edge(local.top(), -1), bottom = edge(local.bottom(), 1);
   if (top < 0 || bottom < 0)
     return -1;
   if (top < 25 && bottom < 25)

@@ -1,4 +1,5 @@
 #include "alpha.h"
+#include "subtitleframe.h"
 int main() {
   for (int a : {0, 64, 100, 128, 160, 192, 255}) {
     QImage im(1920, 1080, QImage::Format_RGB32);
@@ -12,6 +13,10 @@ int main() {
       p.fillRect(i, 963, 13, 22, Qt::white);
     p.end();
     int got = captionAlpha(im, QRect(725, 963, 470, 22));
+    auto sample = prepareFrame(im);
+    if (got != captionAlpha(sample.image, QRect(725, 963, 470, 22), sample.size,
+                            sample.roi.topLeft()))
+      return 2;
     fprintf(stderr, "alpha %d -> %d\n", a, got);
     if (qAbs(a - got) > 3)
       return 1;
